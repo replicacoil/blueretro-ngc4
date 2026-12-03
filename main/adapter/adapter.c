@@ -477,6 +477,11 @@ bool adapter_bridge_fb(struct raw_fb *fb_data, struct bt_data *bt_data) {
     if (wired_adapter.system_id != WIRED_AUTO && bt_data && bt_data->base.pids) {
         wired_fb_to_generic(config.out_cfg[bt_data->base.pids->id].dev_mode, fb_data, &fb_input);
 
+        /* Remember if rumble is requested so the BT fb task can keep it alive */
+        if (fb_input.type == FB_TYPE_RUMBLE) {
+            bt_data->base.rumble_on = (fb_input.state || fb_input.lf_pwr || fb_input.hf_pwr) ? 1 : 0;
+        }
+
         if (bt_data->base.pids->type != BT_NONE) {
             ret = wireless_fb_from_generic(&fb_input, bt_data);
         }
@@ -509,6 +514,7 @@ void adapter_toggle_fb(uint32_t wired_id, uint32_t duration_us, uint8_t lf_pwr, 
             rumble_mute = true;
             adapter_fb_stop_timer_start(wired_id, duration_us);
             wireless_fb_from_generic(&fb_data, bt_data);
+            bt_data->base.rumble_on = 1;
             bt_hid_feedback(device, bt_data->base.output);
         }
     }

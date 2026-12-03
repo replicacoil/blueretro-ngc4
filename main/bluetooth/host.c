@@ -32,10 +32,14 @@
 #include "adapter/wired/wired.h"
 #include "adapter/hid_parser.h"
 #include "bluetooth/hidp/ps.h"
+#include "bluetooth/hidp/sw2.h"
 
 #define BT_TX 0
 #define BT_RX 1
-#define BT_FB_TASK_DELAY_CNT 30
+/* Periodic feedback re-send, time based so it does not depend on the task loop period */
+#define BT_FB_IDLE_REFRESH_US 300000 /* All devices, same as the old 30 loops x 10 ms */
+#define BT_FB_RUMBLE_REFRESH_US 16000 /* Rumbling devices, same as PC_RUMBLE_REFRESH in SDL_hidapi_gamecube.c */
+#define BT_FB_KEEPALIVE_MIN_FREE 1024 /* Skip keep-alive when the 2 KB TX queue is more than half full */
 
 enum {
     /* BT CTRL flags */
@@ -206,13 +210,24 @@ static void bt_tx_task(void *param) {
     }
 }
 
+/* Devices that need the rumble state re-sent continuously to keep it going */
+static bool bt_fb_rumble_keepalive(struct bt_dev *device, struct bt_data *bt_data) {
+    /* Only the Switch 2 NSO GameCube controller */
+    return device->ids.type == BT_SW2 && bt_data->base.pid == SW2_GC_PID;
+}
+
 static void bt_fb_task(void *param) {
     uint32_t *fb_len;
     struct raw_fb *fb_data = NULL;
-    uint32_t delay_cnt = BT_FB_TASK_DELAY_CNT; /* 100ms * 30 = 3sec */
+    int64_t last_idle_tx = esp_timer_get_time();
+    int64_t last_tx[BT_MAX_DEV] = {0};
 
     while(1) {
         bool fb_changed = false;
+        bool force_tx = false;
+        bool rumble_active = false;
+        int64_t now;
+
         /* Look for rumble/led feedback data */
         while ((fb_data = (struct raw_fb *)queue_bss_dequeue(wired_adapter.input_q_hdl, &fb_len))) {
             struct bt_dev *device = NULL;
@@ -241,7 +256,7 @@ static void bt_fb_task(void *param) {
                 case FB_TYPE_RUMBLE:
                     if (bt_data) {
                         fb_changed = adapter_bridge_fb(fb_data, bt_data);
-                        delay_cnt = 0;
+                        force_tx = true;
                     }
                     break;
                 case FB_TYPE_GAME_ID:
@@ -260,8 +275,10 @@ static void bt_fb_task(void *param) {
             queue_bss_return(wired_adapter.input_q_hdl, (uint8_t *)fb_data, fb_len);
         }
 
-        /* TX Feedback every 10 ms if rumble on, every 3 sec otherwise */
-        if (delay_cnt-- == 0 || fb_changed) {
+        now = esp_timer_get_time();
+
+        if (force_tx || fb_changed || (now - last_idle_tx) >= BT_FB_IDLE_REFRESH_US) {
+            /* TX feedback to all devices on change, and every 300 ms otherwise */
             for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
                 struct bt_dev *device = &bt_dev[i];
 
@@ -269,11 +286,34 @@ static void bt_fb_task(void *param) {
                     struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
 
                     bt_hid_feedback(device, bt_data->base.output);
+                    last_tx[i] = now;
                 }
             }
-            delay_cnt = BT_FB_TASK_DELAY_CNT;
+            last_idle_tx = now;
         }
-        vTaskDelay(10 / portTICK_PERIOD_MS);
+
+        /* Keep rumble alive: re-send every 16 ms to the devices that are rumbling */
+        for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+            struct bt_dev *device = &bt_dev[i];
+
+            if (atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
+                struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
+
+                if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data)) {
+                    rumble_active = true;
+                    /* Best effort: the BT TX path moves roughly one packet per 10 ms for
+                     * all devices together, skip rather than block when the queue backs up */
+                    if ((now - last_tx[i]) >= BT_FB_RUMBLE_REFRESH_US &&
+                        xRingbufferGetCurFreeSize(txq_hdl) >= BT_FB_KEEPALIVE_MIN_FREE) {
+                        bt_hid_feedback(device, bt_data->base.output);
+                        last_tx[i] = now;
+                    }
+                }
+            }
+        }
+
+        /* Wake at each tick while rumbling to hit the 16 ms refresh, 10 ms when idle */
+        vTaskDelay(rumble_active ? 1 : pdMS_TO_TICKS(10));
     }
 }
 

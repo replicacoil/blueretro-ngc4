@@ -524,6 +524,8 @@ struct bt_data_base {
     uint16_t vid;
     uint16_t pid;
     uint8_t output[128];
+    /* Rumble requested by the console, BT fb task re-send it periodically while set */
+    uint8_t rumble_on;
 };
 
 struct bt_data {

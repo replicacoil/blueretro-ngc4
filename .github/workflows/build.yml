@@ -2,7 +2,7 @@ name: build
 on:
   workflow_dispatch:
   push:
-    branches: [ retroscaler-4port ]
+    branches: [ '**' ]
 
 jobs:
   build:
@@ -26,6 +26,15 @@ jobs:
         cat version.txt
         cp configs/hw1/gamecube sdkconfig
         BR_HW=_hw1 BR_SYS=_gamecube idf.py reconfigure build
+    - name: Merge into one image flashed at 0x0
+      shell: bash
+      run: |
+        . $IDF_PATH/export.sh
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        VER=$(git describe --always --tags)
+        cd build
+        python -m esptool --chip esp32 merge_bin -o "BlueRetro_${VER}_4port_combined_flash_at_0x0.bin" @flash_args
+        ls -l BlueRetro_*.bin
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
