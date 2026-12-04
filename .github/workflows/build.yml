@@ -10,7 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fast_tx: [0, 1]
+        include:
+          - variant: ka16
+            rumble_us: 16000
+          - variant: noka
+            rumble_us: 10000000
     container:
       image: ghcr.io/darthcloud/idf-blueretro:v5.5.0_2024-12-02
 
@@ -20,11 +24,11 @@ jobs:
       with:
         submodules: recursive
         fetch-depth: 0
-    - name: Set BT TX polling mode for this variant
+    - name: Set rumble refresh interval for this variant
       shell: bash
       run: |
-        sed -i "s/^#define BT_FB_FAST_TX_POLL [0-9]*/#define BT_FB_FAST_TX_POLL ${{ matrix.fast_tx }}/" main/bluetooth/host.c
-        grep -n "define BT_FB_FAST_TX_POLL" main/bluetooth/host.c
+        sed -i "s/^#define BT_FB_RUMBLE_REFRESH_US [0-9]*/#define BT_FB_RUMBLE_REFRESH_US ${{ matrix.rumble_us }}/" main/bluetooth/host.c
+        grep -n "define BT_FB_RUMBLE_REFRESH_US" main/bluetooth/host.c
     - name: Build with ESP-IDF
       shell: bash
       run: |
@@ -42,12 +46,12 @@ jobs:
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
         VER=$(git describe --always --tags)
         cd build
-        python -m esptool --chip esp32 merge_bin -o "BlueRetro_${VER}_4port_fasttx${{ matrix.fast_tx }}_combined_flash_at_0x0.bin" @flash_args
+        python -m esptool --chip esp32 merge_bin -o "BlueRetro_${VER}_4port_${{ matrix.variant }}_combined_flash_at_0x0.bin" @flash_args
         ls -l BlueRetro_*.bin
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
-        name: retroscaler4port_fasttx${{ matrix.fast_tx }}
+        name: retroscaler4port_${{ matrix.variant }}
         path: |
           build/partition_table/partition-table.bin
           build/bootloader/bootloader.bin
