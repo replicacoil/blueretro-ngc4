@@ -233,6 +233,7 @@ static void bt_fb_task(void *param) {
     uint32_t stat_changes = 0;
     uint32_t stat_sent = 0;
     uint32_t stat_keepalive = 0;
+    bool was_active = false;
     int64_t last_stat = last_idle_tx;
 
     while(1) {
@@ -377,21 +378,28 @@ static void bt_fb_task(void *param) {
             }
         }
 
-        /* Once per second while rumbling, report what really went out */
+        /* Report what really went out: once per second while rumbling, and when a rumble burst ends */
         if (!rumble_active) {
+            if (was_active && (stat_changes || stat_sent || stat_keepalive)) {
+                printf("# rumble: %u changes, %u change packets, %u keep-alives in %u ms\n",
+                    (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive,
+                    (unsigned int)((now - last_stat) / 1000));
+            }
             stat_changes = 0;
             stat_sent = 0;
             stat_keepalive = 0;
             last_stat = now;
         }
         else if ((now - last_stat) >= 1000000) {
-            printf("# rumble: %u changes, %u change packets, %u keep-alives in the last second\n",
-                (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive);
+            printf("# rumble: %u changes, %u change packets, %u keep-alives in %u ms\n",
+                (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive,
+                (unsigned int)((now - last_stat) / 1000));
             stat_changes = 0;
             stat_sent = 0;
             stat_keepalive = 0;
             last_stat = now;
         }
+        was_active = rumble_active;
 
 #if BT_FB_FAST_TX_POLL
         /* Let the TX task poll every tick while a GameCube pad rumbles */
