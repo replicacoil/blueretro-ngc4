@@ -39,12 +39,14 @@
 /* Periodic feedback re-send, time based so it does not depend on the task loop period */
 #define BT_FB_IDLE_REFRESH_US 300000 /* All devices, same as the old 30 loops x 10 ms */
 #define BT_FB_RUMBLE_REFRESH_US 16000 /* Rumbling devices, same as PC_RUMBLE_REFRESH in SDL_hidapi_gamecube.c */
-#define BT_FB_KEEPALIVE_MAX_QUEUED 2 /* Skip keep-alive while more TX packets than this are still waiting to be sent */
+#define BT_FB_KEEPALIVE_MAX_QUEUED 0 /* Only queue a GameCube rumble packet when no other TX packet is waiting */
+#define BT_FB_FAST_TX_POLL 1 /* 1: poll the BT TX queue every tick while a GameCube pad rumbles, 0: every 10 ms */
 
 enum {
     /* BT CTRL flags */
     BT_CTRL_READY = 0,
     BT_HOST_DBG_MODE,
+    BT_TX_FAST,
 };
 
 struct bt_host_link_keys {
@@ -205,7 +207,12 @@ static void bt_tx_task(void *param) {
             }
         }
         else {
+#if BT_FB_FAST_TX_POLL
+            /* Poll every tick while a GameCube pad rumbles, 10 ms otherwise */
+            vTaskDelay(atomic_test_bit(&bt_flags, BT_TX_FAST) ? 1 : 10 / portTICK_PERIOD_MS);
+#else
             vTaskDelay(10 / portTICK_PERIOD_MS);
+#endif
         }
     }
 }
@@ -221,13 +228,15 @@ static void bt_fb_task(void *param) {
     struct raw_fb *fb_data = NULL;
     int64_t last_idle_tx = esp_timer_get_time();
     int64_t last_tx[BT_MAX_DEV] = {0};
-    uint32_t ka_sent = 0;
-    uint32_t ka_skipped = 0;
+    uint32_t pending_mask = 0; /* GameCube pads with a rumble change not sent yet */
+    uint32_t next_dev = 0;
+    uint32_t stat_changes = 0;
+    uint32_t stat_sent = 0;
+    uint32_t stat_keepalive = 0;
     int64_t last_stat = last_idle_tx;
 
     while(1) {
         bool force_tx = false;
-        uint32_t tx_mask = 0; /* Devices to send to on their own */
         bool rumble_active = false;
         int64_t now;
 
@@ -261,7 +270,8 @@ static void bt_fb_task(void *param) {
                         adapter_bridge_fb(fb_data, bt_data);
                         if (fb_data->header.type == FB_TYPE_RUMBLE && bt_fb_rumble_keepalive(device, bt_data)) {
                             /* GameCube pad rumble: only this pad has a new state to send */
-                            tx_mask |= 1U << (uint32_t)(device - bt_dev);
+                            pending_mask |= 1U << (uint32_t)(device - bt_dev);
+                            stat_changes++;
                         }
                         else {
                             force_tx = true;
@@ -296,65 +306,102 @@ static void bt_fb_task(void *param) {
 
                     bt_hid_feedback(device, bt_data->base.output);
                     last_tx[i] = now;
+                    pending_mask &= ~(1U << i);
                 }
             }
             last_idle_tx = now;
         }
-        else if (tx_mask) {
-            /* TX the new rumble state only to the GameCube pads that changed */
-            for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
-                struct bt_dev *device = &bt_dev[i];
 
-                if ((tx_mask & (1U << i)) && atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
-                    struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
-
-                    bt_hid_feedback(device, bt_data->base.output);
-                    last_tx[i] = now;
-                }
-            }
-        }
-
-        /* Keep rumble alive: re-send to the devices that are rumbling once the refresh interval is up */
+        /* GameCube pads: keep at most one rumble packet waiting in the BT TX queue and always send the
+         * newest state, so a burst of changes on several pads can not build up a backlog. A pad with a
+         * rumble change goes first, then the pads that are due for a keep-alive, round robin. */
         UBaseType_t txq_waiting = 0;
+        int32_t pick = -1;
+        bool pick_is_change = false;
+
         vRingbufferGetInfo(txq_hdl, NULL, NULL, NULL, NULL, &txq_waiting);
+
         for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
             struct bt_dev *device = &bt_dev[i];
 
-            if (atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
+            if (!atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
+                pending_mask &= ~(1U << i);
+            }
+            else {
                 struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
 
                 if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data)) {
                     rumble_active = true;
-                    if ((now - last_tx[i]) >= BT_FB_RUMBLE_REFRESH_US) {
-                        /* Best effort: the BT TX path moves roughly one packet per 10 ms for all
-                         * devices together. Never let keep-alives pile up in front of a rumble
-                         * stop or any other packet, skip and retry on the next loop instead. */
-                        if (txq_waiting > BT_FB_KEEPALIVE_MAX_QUEUED) {
-                            ka_skipped++;
-                        }
-                        else {
-                            bt_hid_feedback(device, bt_data->base.output);
-                            last_tx[i] = now;
-                            txq_waiting++;
-                            ka_sent++;
-                        }
+                }
+            }
+        }
+        if (pending_mask) {
+            rumble_active = true;
+        }
+
+        if (txq_waiting <= BT_FB_KEEPALIVE_MAX_QUEUED) {
+            for (uint32_t k = 0; k < BT_MAX_DEV && pick < 0; k++) {
+                uint32_t i = (next_dev + k) % BT_MAX_DEV;
+
+                if (pending_mask & (1U << i)) {
+                    pick = i;
+                    pick_is_change = true;
+                }
+            }
+            for (uint32_t k = 0; k < BT_MAX_DEV && pick < 0; k++) {
+                uint32_t i = (next_dev + k) % BT_MAX_DEV;
+                struct bt_dev *device = &bt_dev[i];
+
+                if (atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
+                    struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
+
+                    if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data) &&
+                        (now - last_tx[i]) >= BT_FB_RUMBLE_REFRESH_US) {
+                        pick = i;
                     }
+                }
+            }
+            if (pick >= 0) {
+                struct bt_dev *device = &bt_dev[pick];
+
+                bt_hid_feedback(device, bt_adapter.data[device->ids.id].base.output);
+                last_tx[pick] = now;
+                pending_mask &= ~(1U << pick);
+                next_dev = pick + 1;
+                if (pick_is_change) {
+                    stat_sent++;
+                }
+                else {
+                    stat_keepalive++;
                 }
             }
         }
 
-        /* Once per second while rumbling, report how many keep-alives really went out */
+        /* Once per second while rumbling, report what really went out */
         if (!rumble_active) {
-            ka_sent = 0;
-            ka_skipped = 0;
+            stat_changes = 0;
+            stat_sent = 0;
+            stat_keepalive = 0;
             last_stat = now;
         }
         else if ((now - last_stat) >= 1000000) {
-            printf("# rumble keep-alive: sent %u, skipped %u in the last second\n", (unsigned int)ka_sent, (unsigned int)ka_skipped);
-            ka_sent = 0;
-            ka_skipped = 0;
+            printf("# rumble: %u changes, %u change packets, %u keep-alives in the last second\n",
+                (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive);
+            stat_changes = 0;
+            stat_sent = 0;
+            stat_keepalive = 0;
             last_stat = now;
         }
+
+#if BT_FB_FAST_TX_POLL
+        /* Let the TX task poll every tick while a GameCube pad rumbles */
+        if (rumble_active) {
+            atomic_set_bit(&bt_flags, BT_TX_FAST);
+        }
+        else {
+            atomic_clear_bit(&bt_flags, BT_TX_FAST);
+        }
+#endif
 
         /* Wake at each tick while rumbling (1 ms with CONFIG_FREERTOS_HZ=1000), 10 ms when idle */
         vTaskDelay(rumble_active ? 1 : pdMS_TO_TICKS(10));

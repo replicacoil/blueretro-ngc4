@@ -1475,7 +1475,7 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
             printf("# BT_HCI_EVT_DISCONN_COMPLETE\n");
             bt_host_get_dev_from_handle(disconn_complete->handle, &device);
             if (device) {
-                printf("# DISCONN from dev: %ld\n", device->ids.id);
+                printf("# DISCONN from dev: %ld reason: 0x%02X\n", device->ids.id, disconn_complete->reason);
 #ifdef CONFIG_RETROSCALER_BLUERETRO_4LEDS_HW
                 dev_led_set(device->ids.id, 0);
 #endif
