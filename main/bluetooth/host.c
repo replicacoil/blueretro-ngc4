@@ -39,7 +39,7 @@
 /* Periodic feedback re-send, time based so it does not depend on the task loop period */
 #define BT_FB_IDLE_REFRESH_US 300000 /* All devices, same as the old 30 loops x 10 ms */
 #define BT_FB_RUMBLE_REFRESH_US 16000 /* Rumbling devices, same as PC_RUMBLE_REFRESH in SDL_hidapi_gamecube.c */
-#define BT_FB_KEEPALIVE_MIN_FREE 1024 /* Skip keep-alive when the 2 KB TX queue is more than half full */
+#define BT_FB_KEEPALIVE_MAX_QUEUED 2 /* Skip keep-alive while more TX packets than this are still waiting to be sent */
 
 enum {
     /* BT CTRL flags */
@@ -221,6 +221,9 @@ static void bt_fb_task(void *param) {
     struct raw_fb *fb_data = NULL;
     int64_t last_idle_tx = esp_timer_get_time();
     int64_t last_tx[BT_MAX_DEV] = {0};
+    uint32_t ka_sent = 0;
+    uint32_t ka_skipped = 0;
+    int64_t last_stat = last_idle_tx;
 
     while(1) {
         bool fb_changed = false;
@@ -292,7 +295,9 @@ static void bt_fb_task(void *param) {
             last_idle_tx = now;
         }
 
-        /* Keep rumble alive: re-send every 16 ms to the devices that are rumbling */
+        /* Keep rumble alive: re-send to the devices that are rumbling once the refresh interval is up */
+        UBaseType_t txq_waiting = 0;
+        vRingbufferGetInfo(txq_hdl, NULL, NULL, NULL, NULL, &txq_waiting);
         for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
             struct bt_dev *device = &bt_dev[i];
 
@@ -301,18 +306,38 @@ static void bt_fb_task(void *param) {
 
                 if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data)) {
                     rumble_active = true;
-                    /* Best effort: the BT TX path moves roughly one packet per 10 ms for
-                     * all devices together, skip rather than block when the queue backs up */
-                    if ((now - last_tx[i]) >= BT_FB_RUMBLE_REFRESH_US &&
-                        xRingbufferGetCurFreeSize(txq_hdl) >= BT_FB_KEEPALIVE_MIN_FREE) {
-                        bt_hid_feedback(device, bt_data->base.output);
-                        last_tx[i] = now;
+                    if ((now - last_tx[i]) >= BT_FB_RUMBLE_REFRESH_US) {
+                        /* Best effort: the BT TX path moves roughly one packet per 10 ms for all
+                         * devices together. Never let keep-alives pile up in front of a rumble
+                         * stop or any other packet, skip and retry on the next loop instead. */
+                        if (txq_waiting > BT_FB_KEEPALIVE_MAX_QUEUED) {
+                            ka_skipped++;
+                        }
+                        else {
+                            bt_hid_feedback(device, bt_data->base.output);
+                            last_tx[i] = now;
+                            txq_waiting++;
+                            ka_sent++;
+                        }
                     }
                 }
             }
         }
 
-        /* Wake at each tick while rumbling to hit the 16 ms refresh, 10 ms when idle */
+        /* Once per second while rumbling, report how many keep-alives really went out */
+        if (!rumble_active) {
+            ka_sent = 0;
+            ka_skipped = 0;
+            last_stat = now;
+        }
+        else if ((now - last_stat) >= 1000000) {
+            printf("# rumble keep-alive: sent %u, skipped %u in the last second\n", (unsigned int)ka_sent, (unsigned int)ka_skipped);
+            ka_sent = 0;
+            ka_skipped = 0;
+            last_stat = now;
+        }
+
+        /* Wake at each tick while rumbling (1 ms with CONFIG_FREERTOS_HZ=1000), 10 ms when idle */
         vTaskDelay(rumble_active ? 1 : pdMS_TO_TICKS(10));
     }
 }
