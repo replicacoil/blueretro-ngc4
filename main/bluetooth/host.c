@@ -226,8 +226,8 @@ static void bt_fb_task(void *param) {
     int64_t last_stat = last_idle_tx;
 
     while(1) {
-        bool fb_changed = false;
         bool force_tx = false;
+        uint32_t tx_mask = 0; /* Devices to send to on their own */
         bool rumble_active = false;
         int64_t now;
 
@@ -258,8 +258,14 @@ static void bt_fb_task(void *param) {
                     /* Fallthrough */
                 case FB_TYPE_RUMBLE:
                     if (bt_data) {
-                        fb_changed = adapter_bridge_fb(fb_data, bt_data);
-                        force_tx = true;
+                        adapter_bridge_fb(fb_data, bt_data);
+                        if (fb_data->header.type == FB_TYPE_RUMBLE && bt_fb_rumble_keepalive(device, bt_data)) {
+                            /* GameCube pad rumble: only this pad has a new state to send */
+                            tx_mask |= 1U << (uint32_t)(device - bt_dev);
+                        }
+                        else {
+                            force_tx = true;
+                        }
                     }
                     break;
                 case FB_TYPE_GAME_ID:
@@ -280,7 +286,7 @@ static void bt_fb_task(void *param) {
 
         now = esp_timer_get_time();
 
-        if (force_tx || fb_changed || (now - last_idle_tx) >= BT_FB_IDLE_REFRESH_US) {
+        if (force_tx || (now - last_idle_tx) >= BT_FB_IDLE_REFRESH_US) {
             /* TX feedback to all devices on change, and every 300 ms otherwise */
             for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
                 struct bt_dev *device = &bt_dev[i];
@@ -293,6 +299,19 @@ static void bt_fb_task(void *param) {
                 }
             }
             last_idle_tx = now;
+        }
+        else if (tx_mask) {
+            /* TX the new rumble state only to the GameCube pads that changed */
+            for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+                struct bt_dev *device = &bt_dev[i];
+
+                if ((tx_mask & (1U << i)) && atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE)) {
+                    struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
+
+                    bt_hid_feedback(device, bt_data->base.output);
+                    last_tx[i] = now;
+                }
+            }
         }
 
         /* Keep rumble alive: re-send to the devices that are rumbling once the refresh interval is up */
