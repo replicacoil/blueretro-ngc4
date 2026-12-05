@@ -11,10 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - variant: ka8
+            rumble_us: 8000
           - variant: ka16
             rumble_us: 16000
-          - variant: noka
-            rumble_us: 10000000
+          - variant: ka32
+            rumble_us: 32000
+          - variant: ka64
+            rumble_us: 64000
     container:
       image: ghcr.io/darthcloud/idf-blueretro:v5.5.0_2024-12-02
 
