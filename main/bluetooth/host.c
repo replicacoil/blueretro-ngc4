@@ -40,6 +40,7 @@
 #define BT_FB_IDLE_REFRESH_US 300000 /* All devices, same as the old 30 loops x 10 ms */
 #define BT_FB_RUMBLE_REFRESH_US 16000 /* Rumbling devices, same as PC_RUMBLE_REFRESH in SDL_hidapi_gamecube.c */
 #define BT_FB_KEEPALIVE_MAX_QUEUED 0 /* Only queue a GameCube rumble packet when no other TX packet is waiting */
+#define BT_FB_CONSOLE_SILENT_US 500000 /* Console stopped polling for this long: stop GameCube rumble */
 #define BT_FB_FAST_TX_POLL 1 /* 1: poll the BT TX queue every tick while a GameCube pad rumbles, 0: every 10 ms */
 
 enum {
@@ -243,11 +244,13 @@ static void bt_fb_task(void *param) {
     int64_t last_tx[BT_MAX_DEV] = {0};
     uint32_t pending_mask = 0; /* GameCube pads with a rumble change not sent yet */
     uint32_t next_dev = 0;
-    uint8_t pend_q[BT_MAX_DEV]; /* Pads with a pending rumble change, oldest first */
+    uint8_t pend_q[2 * BT_MAX_DEV]; /* Pads with a pending rumble change, oldest first (room for stale entries) */
     uint32_t pend_cnt = 0;
     uint32_t dev_pkts[BT_MAX_DEV] = {0};
     int64_t dev_on_at[BT_MAX_DEV] = {0};
     int64_t dev_on_us[BT_MAX_DEV] = {0};
+    uint32_t poll_seen[BT_MAX_DEV] = {0}; /* Console poll counter of each pad's port, last value seen */
+    int64_t poll_seen_at[BT_MAX_DEV] = {0};
     uint32_t stat_changes = 0;
     uint32_t stat_sent = 0;
     uint32_t stat_keepalive = 0;
@@ -346,6 +349,37 @@ static void bt_fb_task(void *param) {
                 }
             }
             last_idle_tx = now;
+        }
+
+        /* Console watchdog: the console polls every port about 60 times per second. If the polls stop
+         * (console off or reset) while a GameCube pad is rumbling, no "off" will ever arrive, so stop it here. */
+        for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+            struct bt_dev *device = &bt_dev[i];
+
+            if (atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE) &&
+                device->ids.out_idx >= 0 && device->ids.out_idx < WIRED_MAX_DEV) {
+                struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
+                uint32_t polls = wired_adapter.data[device->ids.out_idx].frame_cnt;
+
+                if (polls != poll_seen[i]) {
+                    poll_seen[i] = polls;
+                    poll_seen_at[i] = now;
+                }
+                else if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data) &&
+                         (now - poll_seen_at[i]) >= BT_FB_CONSOLE_SILENT_US) {
+                    struct raw_fb stop = {0};
+
+                    stop.header.wired_id = (uint8_t)device->ids.out_idx;
+                    stop.header.type = FB_TYPE_RUMBLE;
+                    stop.header.data_len = 0;
+                    adapter_bridge_fb(&stop, bt_data);
+                    if (!(pending_mask & (1U << i))) {
+                        pend_q[pend_cnt++] = i;
+                    }
+                    pending_mask |= 1U << i;
+                    printf("# console silent, rumble stopped on dev %u\n", (unsigned int)i);
+                }
+            }
         }
 
         /* GameCube pads: keep at most one rumble packet waiting in the BT TX queue and always send the
