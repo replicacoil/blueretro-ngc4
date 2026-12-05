@@ -260,6 +260,7 @@ static void bt_fb_task(void *param) {
     while(1) {
         bool force_tx = false;
         bool rumble_active = false;
+        bool gc_present = false; /* A Switch 2 GameCube pad is connected */
         int64_t now;
 
         /* Drop queue entries that were already sent, or belong to a pad that is gone */
@@ -400,8 +401,11 @@ static void bt_fb_task(void *param) {
             else {
                 struct bt_data *bt_data = &bt_adapter.data[device->ids.id];
 
-                if (bt_data->base.rumble_on && bt_fb_rumble_keepalive(device, bt_data)) {
-                    rumble_active = true;
+                if (bt_fb_rumble_keepalive(device, bt_data)) {
+                    gc_present = true;
+                    if (bt_data->base.rumble_on) {
+                        rumble_active = true;
+                    }
                 }
             }
         }
@@ -486,8 +490,9 @@ static void bt_fb_task(void *param) {
         }
 #endif
 
-        /* Wake at each tick while rumbling (1 ms with CONFIG_FREERTOS_HZ=1000), 10 ms when idle */
-        vTaskDelay(rumble_active ? 1 : pdMS_TO_TICKS(10));
+        /* Wake at each tick (1 ms with CONFIG_FREERTOS_HZ=1000) while a GameCube pad is connected, so a rumble
+         * "on" is not held back by up to 10 ms of idle sleep while the "off" is not. 10 ms without such a pad. */
+        vTaskDelay((rumble_active || gc_present) ? 1 : pdMS_TO_TICKS(10));
     }
 }
 
