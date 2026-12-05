@@ -223,6 +223,19 @@ static bool bt_fb_rumble_keepalive(struct bt_dev *device, struct bt_data *bt_dat
     return device->ids.type == BT_SW2 && bt_data->base.pid == SW2_GC_PID;
 }
 
+static void bt_fb_print_rumble_stats(uint32_t changes, uint32_t sent, uint32_t keepalive, uint32_t window_ms,
+    const uint32_t *pkts, const int64_t *on_us) {
+    printf("# rumble: %u changes, %u change packets, %u keep-alives in %u ms",
+        (unsigned int)changes, (unsigned int)sent, (unsigned int)keepalive, (unsigned int)window_ms);
+    /* Per pad (dN = BT device number): packets sent, and how long the host kept rumble on */
+    for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+        if (pkts[i]) {
+            printf(" | d%u: %u pkts, on %u ms", (unsigned int)i, (unsigned int)pkts[i], (unsigned int)(on_us[i] / 1000));
+        }
+    }
+    printf("\n");
+}
+
 static void bt_fb_task(void *param) {
     uint32_t *fb_len;
     struct raw_fb *fb_data = NULL;
@@ -230,6 +243,11 @@ static void bt_fb_task(void *param) {
     int64_t last_tx[BT_MAX_DEV] = {0};
     uint32_t pending_mask = 0; /* GameCube pads with a rumble change not sent yet */
     uint32_t next_dev = 0;
+    uint8_t pend_q[BT_MAX_DEV]; /* Pads with a pending rumble change, oldest first */
+    uint32_t pend_cnt = 0;
+    uint32_t dev_pkts[BT_MAX_DEV] = {0};
+    int64_t dev_on_at[BT_MAX_DEV] = {0};
+    int64_t dev_on_us[BT_MAX_DEV] = {0};
     uint32_t stat_changes = 0;
     uint32_t stat_sent = 0;
     uint32_t stat_keepalive = 0;
@@ -240,6 +258,18 @@ static void bt_fb_task(void *param) {
         bool force_tx = false;
         bool rumble_active = false;
         int64_t now;
+
+        /* Drop queue entries that were already sent, or belong to a pad that is gone */
+        {
+            uint32_t n = 0;
+
+            for (uint32_t k = 0; k < pend_cnt; k++) {
+                if (pending_mask & (1U << pend_q[k])) {
+                    pend_q[n++] = pend_q[k];
+                }
+            }
+            pend_cnt = n;
+        }
 
         /* Look for rumble/led feedback data */
         while ((fb_data = (struct raw_fb *)queue_bss_dequeue(wired_adapter.input_q_hdl, &fb_len))) {
@@ -271,7 +301,12 @@ static void bt_fb_task(void *param) {
                         adapter_bridge_fb(fb_data, bt_data);
                         if (fb_data->header.type == FB_TYPE_RUMBLE && bt_fb_rumble_keepalive(device, bt_data)) {
                             /* GameCube pad rumble: only this pad has a new state to send */
-                            pending_mask |= 1U << (uint32_t)(device - bt_dev);
+                            uint32_t idx = (uint32_t)(device - bt_dev);
+
+                            if (!(pending_mask & (1U << idx))) {
+                                pend_q[pend_cnt++] = idx;
+                            }
+                            pending_mask |= 1U << idx;
                             stat_changes++;
                         }
                         else {
@@ -341,9 +376,13 @@ static void bt_fb_task(void *param) {
         }
 
         if (txq_waiting <= BT_FB_KEEPALIVE_MAX_QUEUED) {
-            for (uint32_t k = 0; k < BT_MAX_DEV && pick < 0; k++) {
-                uint32_t i = (next_dev + k) % BT_MAX_DEV;
+            while (pend_cnt && pick < 0) {
+                uint32_t i = pend_q[0];
 
+                pend_cnt--;
+                for (uint32_t k = 0; k < pend_cnt; k++) {
+                    pend_q[k] = pend_q[k + 1];
+                }
                 if (pending_mask & (1U << i)) {
                     pick = i;
                     pick_is_change = true;
@@ -369,8 +408,16 @@ static void bt_fb_task(void *param) {
                 last_tx[pick] = now;
                 pending_mask &= ~(1U << pick);
                 next_dev = pick + 1;
+                dev_pkts[pick]++;
                 if (pick_is_change) {
                     stat_sent++;
+                    if (bt_adapter.data[device->ids.id].base.rumble_on) {
+                        dev_on_at[pick] = now;
+                    }
+                    else if (dev_on_at[pick]) {
+                        dev_on_us[pick] = now - dev_on_at[pick];
+                        dev_on_at[pick] = 0;
+                    }
                 }
                 else {
                     stat_keepalive++;
@@ -379,24 +426,18 @@ static void bt_fb_task(void *param) {
         }
 
         /* Report what really went out: once per second while rumbling, and when a rumble burst ends */
-        if (!rumble_active) {
-            if (was_active && (stat_changes || stat_sent || stat_keepalive)) {
-                printf("# rumble: %u changes, %u change packets, %u keep-alives in %u ms\n",
-                    (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive,
-                    (unsigned int)((now - last_stat) / 1000));
+        if (!rumble_active || (now - last_stat) >= 1000000) {
+            if (rumble_active || (was_active && (stat_changes || stat_sent || stat_keepalive))) {
+                bt_fb_print_rumble_stats(stat_changes, stat_sent, stat_keepalive, (uint32_t)((now - last_stat) / 1000),
+                    dev_pkts, dev_on_us);
             }
             stat_changes = 0;
             stat_sent = 0;
             stat_keepalive = 0;
-            last_stat = now;
-        }
-        else if ((now - last_stat) >= 1000000) {
-            printf("# rumble: %u changes, %u change packets, %u keep-alives in %u ms\n",
-                (unsigned int)stat_changes, (unsigned int)stat_sent, (unsigned int)stat_keepalive,
-                (unsigned int)((now - last_stat) / 1000));
-            stat_changes = 0;
-            stat_sent = 0;
-            stat_keepalive = 0;
+            for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+                dev_pkts[i] = 0;
+                dev_on_us[i] = 0;
+            }
             last_stat = now;
         }
         was_active = rumble_active;
