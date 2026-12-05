@@ -908,6 +908,11 @@ static void bt_hci_cmd_le_set_scan_enable(uint32_t enable) {
     bt_hci_cmd(BT_HCI_OP_LE_SET_SCAN_ENABLE, sizeof(*le_set_scan_enable));
 }
 
+/* Requested LE connection interval, in 1.25 ms units. The controller has been settling on the max (12 = 15 ms),
+ * set the max to 6 to get 7.5 ms links. */
+#define BT_LE_CONN_INTERVAL_MIN 6
+#define BT_LE_CONN_INTERVAL_MAX 12
+
 static void bt_hci_cmd_le_create_conn(void *bdaddr_le) {
     struct bt_hci_cp_le_create_conn *le_create_conn = (struct bt_hci_cp_le_create_conn *)&bt_hci_pkt_tmp.cp;
     printf("# %s\n", __FUNCTION__);
@@ -918,8 +923,8 @@ static void bt_hci_cmd_le_create_conn(void *bdaddr_le) {
     le_create_conn->scan_window = 18;
     le_create_conn->filter_policy = 0x00;
     le_create_conn->own_addr_type = 0x00;
-    le_create_conn->conn_interval_min = 6;
-    le_create_conn->conn_interval_max = 12;
+    le_create_conn->conn_interval_min = BT_LE_CONN_INTERVAL_MIN;
+    le_create_conn->conn_interval_max = BT_LE_CONN_INTERVAL_MAX;
     le_create_conn->conn_latency = 0;
     /* 20s. The stock 3s is not enough headroom for a second controller's full
      * init sequence to run concurrently with an established link, so the new
