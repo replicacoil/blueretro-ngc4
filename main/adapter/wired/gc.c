@@ -19,6 +19,10 @@ enum {
     GC_X,
     GC_Y,
     GC_START,
+    /* Not buttons of a real GameCube pad: bits 6 and 7 of the first button byte are always 0 on one.
+     * Used to report the Switch 2 Home and Capture buttons to software that knows about them. */
+    GC_HOME = 6,
+    GC_CAPTURE,
     GC_LD_LEFT = 8,
     GC_LD_RIGHT,
     GC_LD_DOWN,
@@ -56,7 +60,7 @@ struct gc_kb_map {
     uint8_t xor;
 } __packed;
 
-static const uint32_t gc_mask[4] = {0x773F0FFF, 0x00000000, 0x00000000, BR_COMBO_MASK};
+static const uint32_t gc_mask[4] = {0x77FF0FFF, 0x00000000, 0x00000000, BR_COMBO_MASK};
 static const uint32_t gc_desc[4] = {0x110000FF, 0x00000000, 0x00000000, 0x00000000};
 static DRAM_ATTR const uint32_t gc_btns_mask[32] = {
     0, 0, 0, 0,
@@ -64,7 +68,7 @@ static DRAM_ATTR const uint32_t gc_btns_mask[32] = {
     BIT(GC_LD_LEFT), BIT(GC_LD_RIGHT), BIT(GC_LD_DOWN), BIT(GC_LD_UP),
     0, 0, 0, 0,
     BIT(GC_B), BIT(GC_X), BIT(GC_A), BIT(GC_Y),
-    BIT(GC_START), 0, 0, 0,
+    BIT(GC_START), 0, BIT(GC_HOME), BIT(GC_CAPTURE),
     0, BIT(GC_Z), BIT(GC_L), 0,
     0, BIT(GC_Z), BIT(GC_R), 0,
 };
@@ -74,7 +78,7 @@ static DRAM_ATTR const uint32_t gc_btns_mask_alt[32] = {
     BIT(GC_LD_LEFT), BIT(GC_LD_RIGHT), BIT(GC_LD_DOWN), BIT(GC_LD_UP),
     0, 0, 0, 0,
     BIT(GC_Y), BIT(GC_A), BIT(GC_B), BIT(GC_X),
-    BIT(GC_START), 0, 0, 0,
+    BIT(GC_START), 0, BIT(GC_HOME), BIT(GC_CAPTURE),
     0, BIT(GC_Z), BIT(GC_L), 0,
     0, BIT(GC_Z), BIT(GC_R), 0,
 };
